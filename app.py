@@ -1,44 +1,44 @@
-                "Mobile Match", "Address Match Score", "House Match",
-                "Query House", "Record House", "Query Sector", "Record Sector",
-                "Final Match Score", "TinyBERT Raw Score",
-            ]
-            display_cols = [c for c in display_cols if c and c in final.columns]
-            st.subheader("Ranked matches")
-            st.dataframe(style_results(final[display_cols]), use_container_width=True, hide_index=True)
-            st.caption(
-                "Exact mobile matches are ranked first. Remaining rows are ranked by structured address similarity; "
-                "TinyBERT is only a secondary address reranker. Scores are ranking aids, not probabilities."
-            )
+import io
+import re
+import time
+from difflib import SequenceMatcher
+from typing import List, Tuple
+
+import gspread
+import pandas as pd
+import streamlit as st
+import torch
+from google.oauth2.service_account import Credentials
+from transformers import AutoModelForSequenceClassification, AutoTokenizer
+from openpyxl.styles import Font, PatternFill
 
 
 # ============================================================
-# EXPORT
+# APP CONFIG
 # ============================================================
 
-if st.session_state.last_results is not None:
-    st.divider()
-    st.subheader("⬇️ Export results")
-    output = io.BytesIO()
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        st.session_state.last_results.to_excel(writer, index=False, sheet_name="Matches")
-        ws = writer.sheets["Matches"]
-        red = PatternFill(fill_type="solid", fgColor="B71C1C")
-        pale = PatternFill(fill_type="solid", fgColor="EF9A9A")
-        white = Font(color="FFFFFF", bold=True)
-        dark = Font(color="300000", bold=True)
-        for row_num in range(2, min(4, ws.max_row) + 1):
-            fill, font = (red, white) if row_num == 2 else (pale, dark)
-            for cell in ws[row_num]:
-                cell.fill = fill
-                cell.font = font
+st.set_page_config(page_title="AI Address Match Tester", page_icon="📍", layout="wide")
+st.title("📍 AI Address Match Tester")
+st.caption(
+    "Hybrid address matching: house/plot number + sector + locality, "
+    "with optional TinyBERT reranking."
+)
 
-    st.download_button(
-        "Download matches (.xlsx)",
-        data=output.getvalue(),
-        file_name="address_match_results.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        use_container_width=True,
-    )
+DEVICE = torch.device("cpu")
+torch.set_num_threads(4)
 
-st.divider()
-st.caption("AI Address Match Tester · Google Sheets access is read-only.")
+WORKSHEET_NAME = "Start From-67378- Offer No."
+MODEL_ID = "cross-encoder/ms-marco-TinyBERT-L2-v2"
+SCOPES = [
+    "https://www.googleapis.com/auth/spreadsheets.readonly",
+    "https://www.googleapis.com/auth/drive.readonly",
+]
+
+st.session_state.setdefault("dataframe", None)
+st.session_state.setdefault("last_results", None)
+st.session_state.setdefault("last_query", "")
+
+
+# ============================================================
+# GOOGLE SHEETS
+# ============================================================
