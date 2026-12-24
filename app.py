@@ -320,7 +320,7 @@ else:
         "in Streamlit Secrets will access it in read-only mode."
     )
 
-    sheet_url = st.secret.get("sheet_url", "").strip()
+    sheet_url = st.secrets.get("sheet_url", "").strip()
     if not sheet_url:
         st.error("Google sheet URL is missing from streamlit secrets.")
         st.stop()
