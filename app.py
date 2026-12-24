@@ -12,7 +12,7 @@ from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
 
 # ============================================================
-# PAGE CONFIGURATION
+# CONFIGURATION
 # ============================================================
 
 st.set_page_config(
@@ -23,15 +23,16 @@ st.set_page_config(
 
 st.title("📍 AI Address Match Tester")
 st.caption(
-    "Find and compare matching addresses using CPU-friendly "
-    "transformer rerankers. Supports Excel and Google Sheets."
+    "Automatically connects to Google Sheets, loads the selected worksheet, "
+    "and ranks address matches with TinyBERT by default."
 )
 
 DEVICE = torch.device("cpu")
-
-# Keep CPU usage configurable and avoid oversubscribing small servers.
 CPU_THREADS = 4
 torch.set_num_threads(CPU_THREADS)
+
+# The exact worksheet/tab name inside the spreadsheet configured in Secrets.
+WORKSHEET_NAME = "Start From-67378- Offer No."
 
 MODELS = {
     "TinyBERT - Fastest": "cross-encoder/ms-marco-TinyBERT-L2-v2",
@@ -54,10 +55,10 @@ def init_state():
     defaults = {
         "dataframe": None,
         "data_source_label": None,
-        "google_sheet_url": "",
-        "google_worksheet": "",
         "last_results": {},
         "last_query": "",
+        "sheet_loaded": False,
+        "sheet_error": None,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -73,7 +74,7 @@ init_state()
 
 @st.cache_resource(show_spinner=False)
 def load_model(model_id: str):
-    """Download/cache one tokenizer and sequence-classification model."""
+    """Download once and cache the tokenizer/model for this app process."""
     tokenizer = AutoTokenizer.from_pretrained(model_id)
     model = AutoModelForSequenceClassification.from_pretrained(model_id)
     model.to(DEVICE)
@@ -85,39 +86,46 @@ def load_model(model_id: str):
 # GOOGLE SHEETS
 # ============================================================
 
-def get_service_account_info() -> dict:
-    """Read the service-account JSON fields from Streamlit Secrets."""
-    if "gcp_service_account" not in st.secrets:
-        raise RuntimeError(
-            "Google credentials are not configured. Add a "
-            "[gcp_service_account] section to Streamlit Secrets."
-        )
-    return dict(st.secrets["gcp_service_account"])
-
-
 @st.cache_resource(show_spinner=False)
 def get_google_client():
-    info = get_service_account_info()
+    if "gcp_service_account" not in st.secrets:
+        raise RuntimeError(
+            "Missing [gcp_service_account] in Streamlit Secrets. "
+            "Add the service-account JSON fields before deploying."
+        )
+
     credentials = Credentials.from_service_account_info(
-        info,
+        dict(st.secrets["gcp_service_account"]),
         scopes=SCOPES,
     )
     return gspread.authorize(credentials)
 
 
-def get_spreadsheet_worksheets(sheet_url: str) -> List[str]:
+def get_sheet_url() -> str:
+    url = str(st.secrets.get("sheet_url", "")).strip()
+    if not url:
+        raise RuntimeError(
+            'Missing "sheet_url" in Streamlit Secrets. Add the Google '
+            "Spreadsheet URL as sheet_url = \"https://docs.google.com/...\"."
+        )
+    return url
+
+
+def fetch_google_sheet() -> pd.DataFrame:
+    """Fetch the configured worksheet automatically; no manual tab selection."""
     client = get_google_client()
-    spreadsheet = client.open_by_url(sheet_url)
-    return [worksheet.title for worksheet in spreadsheet.worksheets()]
+    spreadsheet = client.open_by_url(get_sheet_url())
 
+    available_tabs = [ws.title for ws in spreadsheet.worksheets()]
+    if WORKSHEET_NAME not in available_tabs:
+        raise RuntimeError(
+            f'Worksheet "{WORKSHEET_NAME}" was not found. '
+            f"Available worksheet tabs: {', '.join(available_tabs)}"
+        )
 
-def fetch_google_sheet(sheet_url: str, worksheet_name: str) -> pd.DataFrame:
-    client = get_google_client()
-    spreadsheet = client.open_by_url(sheet_url)
-    worksheet = spreadsheet.worksheet(worksheet_name)
-
-    # get_all_values avoids gspread's numeric/type inference surprises.
+    worksheet = spreadsheet.worksheet(WORKSHEET_NAME)
     values = worksheet.get_all_values()
+
     if not values:
         raise ValueError("The selected worksheet is empty.")
 
@@ -125,7 +133,7 @@ def fetch_google_sheet(sheet_url: str, worksheet_name: str) -> pd.DataFrame:
     if not any(headers):
         raise ValueError("The first row must contain column headers.")
 
-    # Make duplicate/blank headers safe for pandas.
+    # Make duplicate and blank headers safe for pandas.
     safe_headers = []
     seen = {}
     for index, header in enumerate(headers):
@@ -136,37 +144,34 @@ def fetch_google_sheet(sheet_url: str, worksheet_name: str) -> pd.DataFrame:
             name = f"{name}_{count + 1}"
         safe_headers.append(name)
 
-    rows = values[1:]
     normalized_rows = []
-    for row in rows:
+    for row in values[1:]:
         row = list(row)
         if len(row) < len(safe_headers):
             row.extend([""] * (len(safe_headers) - len(row)))
         normalized_rows.append(row[:len(safe_headers)])
 
     df = pd.DataFrame(normalized_rows, columns=safe_headers)
-    # Drop completely blank rows but preserve original data values.
     df = df.replace(r"^\s*$", pd.NA, regex=True).dropna(how="all").fillna("")
+
     if df.empty:
         raise ValueError("The worksheet has headers but no data rows.")
+
     return df
 
 
-# ============================================================
-# DATA LOADING
-# ============================================================
+def auto_load_sheet():
+    """Load the worksheet on the first app run; cache data in session state."""
+    if st.session_state.dataframe is not None:
+        return
 
-def normalize_headers(df: pd.DataFrame) -> pd.DataFrame:
-    result = df.copy()
-    result.columns = [str(column).strip() for column in result.columns]
-    return result
+    with st.spinner(f'Connecting to Google Sheets and loading "{WORKSHEET_NAME}"...'):
+        fetched = fetch_google_sheet()
 
-
-def load_excel(uploaded_file) -> pd.DataFrame:
-    df = pd.read_excel(uploaded_file)
-    if df.empty:
-        raise ValueError("The uploaded Excel file is empty.")
-    return normalize_headers(df)
+    st.session_state.dataframe = fetched
+    st.session_state.data_source_label = f"Google Sheets · {WORKSHEET_NAME}"
+    st.session_state.sheet_loaded = True
+    st.session_state.sheet_error = None
 
 
 # ============================================================
@@ -177,10 +182,8 @@ def clean_address(value) -> str:
     if value is None or pd.isna(value):
         return ""
     text = str(value).lower().strip()
-    # Normalize whitespace only. Do not remove house numbers,
-    # hyphens, sector identifiers, or locality information.
-    text = re.sub(r"\s+", " ", text)
-    return text
+    # Preserve house numbers, hyphens, sectors, and locality information.
+    return re.sub(r"\s+", " ", text)
 
 
 def calculate_scores(
@@ -197,10 +200,8 @@ def calculate_scores(
 
     for start in range(0, total, batch_size):
         batch = addresses[start:start + batch_size]
-        queries = [query] * len(batch)
-
         encoded = tokenizer(
-            queries,
+            [query] * len(batch),
             batch,
             padding=True,
             truncation=True,
@@ -211,14 +212,10 @@ def calculate_scores(
 
         with torch.inference_mode():
             logits = model(**encoded).logits.reshape(-1)
-            batch_scores = logits.detach().cpu().tolist()
+            scores.extend(float(score) for score in logits.detach().cpu().tolist())
 
-        scores.extend(float(score) for score in batch_scores)
         done = min(start + len(batch), total)
-        progress.progress(
-            done / total,
-            text=f"Scoring addresses: {done:,}/{total:,}",
-        )
+        progress.progress(done / total, text=f"Scoring addresses: {done:,}/{total:,}")
 
     progress.empty()
     return scores
@@ -232,11 +229,10 @@ def run_model_search(
     top_k: int,
     batch_size: int,
 ) -> Tuple[pd.DataFrame, float, int]:
-    model_id = MODELS[model_label]
-    tokenizer, model = load_model(model_id)
+    tokenizer, model = load_model(MODELS[model_label])
 
     work = df.copy()
-    # Keep the source row number visible in results.
+    # Google Sheets row 1 contains headers, so first data row is row 2.
     work.insert(0, "Source Row", range(2, len(work) + 2))
     work["_normalized_address"] = work[address_column].apply(clean_address)
 
@@ -244,7 +240,7 @@ def run_model_search(
     if valid.empty:
         raise ValueError("The selected address column has no non-empty addresses.")
 
-    start_time = time.perf_counter()
+    started = time.perf_counter()
     scores = calculate_scores(
         query=clean_address(query),
         addresses=valid["_normalized_address"].tolist(),
@@ -252,7 +248,7 @@ def run_model_search(
         model=model,
         batch_size=batch_size,
     )
-    elapsed = time.perf_counter() - start_time
+    elapsed = time.perf_counter() - started
 
     valid["Match Score"] = scores
     valid["Model"] = model_label
@@ -267,179 +263,113 @@ def run_model_search(
     return valid, elapsed, len(scores)
 
 
+def highlight_best_rows(result_df: pd.DataFrame):
+    """Highlight the three highest-ranked results in red."""
+    def row_style(row):
+        if int(row["Rank"]) <= min(3, len(result_df)):
+            return [
+                "background-color: #c62828; color: white; font-weight: 700;"
+            ] * len(row)
+        return [""] * len(row)
+
+    return result_df.style.apply(row_style, axis=1).format(
+        {"Match Score": "{:.4f}"}
+    )
+
+
 # ============================================================
-# SIDEBAR / DATA SOURCE
+# SIDEBAR
 # ============================================================
 
 with st.sidebar:
-    st.header("⚙️ Data source")
-    source_type = st.radio(
-        "Choose database",
-        ["Excel Upload", "Google Sheets"],
-        help="Choose an Excel workbook or connect to a Google Spreadsheet.",
+    st.header("⚙️ App settings")
+    st.success("Data source: Google Sheets")
+    st.write(f"**Worksheet:** {WORKSHEET_NAME}")
+    st.write("**Default model:** TinyBERT - Fastest")
+    st.caption(
+        "The app uses read-only Google Sheets access. "
+        "Model inference runs locally on the app server using CPU."
     )
-
-    st.divider()
-    st.caption("Models run locally on CPU. The first model load may take time because weights are downloaded and cached.")
-
-
-# Clear old data when switching source type.
-current_source = source_type
-if st.session_state.get("_current_source") != current_source:
-    st.session_state.dataframe = None
-    st.session_state.data_source_label = None
-    st.session_state.last_results = {}
-    st.session_state["_current_source"] = current_source
-
-
-if source_type == "Excel Upload":
-    st.subheader("📄 Upload Excel database")
-    uploaded_file = st.file_uploader(
-        "Choose an Excel file",
-        type=["xlsx", "xls"],
-        key="excel_upload",
-    )
-
-    if uploaded_file is not None:
-        try:
-            # Reload only when the uploaded file changes.
-            file_signature = (uploaded_file.name, uploaded_file.size)
-            if st.session_state.get("_excel_signature") != file_signature:
-                df_loaded = load_excel(uploaded_file)
-                st.session_state.dataframe = df_loaded
-                st.session_state.data_source_label = uploaded_file.name
-                st.session_state["_excel_signature"] = file_signature
-                st.session_state.last_results = {}
-        except Exception as exc:
-            st.error(f"Could not read Excel file: {exc}")
-
-else:
-    st.subheader("🔗 Connect Google Sheets")
-    st.write(
-        "Paste the Google Spreadsheet URL. The service account configured "
-        "in Streamlit Secrets will access it in read-only mode."
-    )
-
-    sheet_url = st.secrets.get("sheet_url", "").strip()
-    if not sheet_url:
-        st.error("Google sheet URL is missing from streamlit secrets.")
-        st.stop()
-    st.success("Google Sheets URL loaded from streamlit Secrets.")
-
-    if sheet_url != st.session_state.google_sheet_url:
-        st.session_state.google_sheet_url = sheet_url
-        st.session_state.google_worksheet = ""
+    if st.button("🔄 Refresh Google Sheet", use_container_width=True):
         st.session_state.dataframe = None
         st.session_state.data_source_label = None
         st.session_state.last_results = {}
-
-    if sheet_url.strip():
-        try:
-            with st.spinner("Connecting to Google Sheets..."):
-                worksheet_names = get_spreadsheet_worksheets(sheet_url.strip())
-
-            if not worksheet_names:
-                st.warning("No worksheets were found in this spreadsheet.")
-            else:
-                default_index = (
-                    worksheet_names.index(st.session_state.google_worksheet)
-                    if st.session_state.google_worksheet in worksheet_names
-                    else 0
-                )
-                selected_worksheet = st.selectbox(
-                    "Select worksheet/tab",
-                    worksheet_names,
-                    index=default_index,
-                )
-                st.session_state.google_worksheet = selected_worksheet
-
-                if st.button(
-                    "Fetch / Refresh Google Sheet",
-                    type="primary",
-                    use_container_width=True,
-                ):
-                    with st.spinner("Fetching spreadsheet records..."):
-                        fetched = fetch_google_sheet(
-                            sheet_url.strip(),
-                            selected_worksheet,
-                        )
-                    st.session_state.dataframe = fetched
-                    st.session_state.data_source_label = (
-                        f"Google Sheets · {selected_worksheet}"
-                    )
-                    st.session_state.last_results = {}
-                    st.success(f"Fetched {len(fetched):,} rows successfully.")
-
-                # Keep loaded sheet available across Streamlit reruns.
-                if (
-                    st.session_state.dataframe is not None
-                    and st.session_state.data_source_label
-                    == f"Google Sheets · {selected_worksheet}"
-                ):
-                    st.caption("Previously fetched data is loaded. Use Fetch / Refresh to retrieve the latest sheet values.")
-
-        except Exception as exc:
-            st.error(
-                "Google Sheets connection failed. Check the URL, API enablement, "
-                "service-account Secrets, and spreadsheet sharing permissions. "
-                f"Details: {exc}"
-            )
+        st.session_state.sheet_loaded = False
+        st.rerun()
 
 
 # ============================================================
-# MAIN WORKSPACE
+# AUTOMATIC STARTUP
 # ============================================================
 
-df = st.session_state.dataframe
+try:
+    auto_load_sheet()
+except Exception as exc:
+    st.session_state.sheet_error = str(exc)
 
-if df is None:
-    st.info("Load an Excel file or fetch a Google Sheet to begin.")
-    st.markdown(
-        """
-        **Example addresses you can test**
-        - `D-52 Prashant Vihar Delhi`
-        - `Boranada Jodhpur Rajasthan`
-        - `H-19 South City-2 Gurgaon`
-        - `Sec-105 Mohali Hills Emarr Mohali`
-        """
+if st.session_state.sheet_error:
+    st.error("Could not automatically load the Google Sheet.")
+    st.code(st.session_state.sheet_error)
+    st.info(
+        "Check that Streamlit Secrets contains sheet_url and "
+        "[gcp_service_account], and that the service-account email has "
+        "Viewer access to the spreadsheet."
     )
     st.stop()
 
-df = normalize_headers(df)
-
-if df.empty:
-    st.warning("The loaded data contains no records.")
+df = st.session_state.dataframe
+if df is None or df.empty:
+    st.warning("The Google worksheet contains no records.")
     st.stop()
 
+df = df.copy()
+df.columns = [str(column).strip() for column in df.columns]
+
 st.success(
-    f"Loaded **{len(df):,} records** from **{st.session_state.data_source_label}**."
+    f'Connected · Loaded **{len(df):,} records** from '
+    f'**{WORKSHEET_NAME}**.'
 )
+
+# Warm the default model on app startup so the first search is ready to run.
+with st.spinner("Preparing TinyBERT - Fastest (first startup downloads model weights)..."):
+    try:
+        load_model(MODELS["TinyBERT - Fastest"])
+        st.success("TinyBERT is loaded and ready.")
+    except Exception as exc:
+        st.error(f"TinyBERT could not be loaded: {exc}")
+        st.stop()
+
+
+# ============================================================
+# DATA OVERVIEW
+# ============================================================
 
 metric1, metric2, metric3 = st.columns(3)
 metric1.metric("Total records", f"{len(df):,}")
 metric2.metric("Total columns", f"{len(df.columns):,}")
+
 address_candidates = [
     column for column in df.columns
     if "address" in str(column).lower()
 ]
 metric3.metric("Possible address columns", len(address_candidates))
 
-with st.expander("Preview loaded data", expanded=False):
+with st.expander("Preview loaded Google Sheet", expanded=False):
     st.dataframe(df.head(15), use_container_width=True, hide_index=True)
 
 
 # ============================================================
-# SEARCH CONTROLS
+# SEARCH WORKSPACE
 # ============================================================
 
 st.divider()
 st.header("🔎 Find matching addresses")
 
-default_address_index = (
-    list(df.columns).index(address_candidates[0])
-    if address_candidates
-    else 0
-)
+if address_candidates:
+    default_address_index = 0
+    address_column_default = address_candidates[0]
+else:
+    address_column_default = df.columns[0]
 
 left, right = st.columns([2, 3])
 
@@ -447,7 +377,7 @@ with left:
     address_column = st.selectbox(
         "Address column",
         options=list(df.columns),
-        index=default_address_index,
+        index=list(df.columns).index(address_column_default),
     )
 
 with right:
@@ -462,23 +392,15 @@ with model_col:
     selected_models = st.multiselect(
         "Transformer models",
         options=list(MODELS.keys()),
-        default=["MiniLM - Balanced"],
-        help="Select one model for normal use or multiple models to benchmark rankings.",
+        default=["TinyBERT - Fastest"],
+        help="TinyBERT is selected by default for fast CPU inference.",
     )
 
 with top_col:
-    top_k = st.selectbox(
-        "Top matches",
-        options=[5, 10, 20, 50, 100],
-        index=1,
-    )
+    top_k = st.selectbox("Top matches", [5, 10, 20, 50, 100], index=1)
 
 with batch_col:
-    batch_size = st.selectbox(
-        "CPU batch size",
-        options=[4, 8, 16, 32],
-        index=2,
-    )
+    batch_size = st.selectbox("CPU batch size", [4, 8, 16, 32], index=2)
 
 search_clicked = st.button(
     "🚀 Find matching addresses",
@@ -494,13 +416,12 @@ if search_clicked:
     else:
         model_results: Dict[str, pd.DataFrame] = {}
         summary_rows = []
-
         st.session_state.last_query = search_address.strip()
 
         for model_label in selected_models:
             st.subheader(f"Results · {model_label}")
             try:
-                with st.spinner(f"Loading and running {model_label}..."):
+                with st.spinner(f"Running {model_label}..."):
                     result_df, elapsed, scored_count = run_model_search(
                         df=df,
                         address_column=address_column,
@@ -511,33 +432,31 @@ if search_clicked:
                     )
 
                 model_results[model_label] = result_df
-                best_score = float(result_df["Match Score"].iloc[0])
 
+                best_score = float(result_df["Match Score"].iloc[0])
                 a, b, c = st.columns(3)
                 a.metric("Best raw score", f"{best_score:.4f}")
                 b.metric("Addresses scored", f"{scored_count:,}")
                 c.metric("Scoring time", f"{elapsed:.2f} sec")
 
                 st.dataframe(
-                    result_df,
+                    highlight_best_rows(result_df),
                     use_container_width=True,
                     hide_index=True,
                 )
-
                 st.caption(
+                    "Red rows mark the three highest-ranked matches. "
                     "Raw reranker scores are model-specific relevance scores, "
                     "not calibrated probabilities or guaranteed correctness."
                 )
 
-                summary_rows.append(
-                    {
-                        "Model": model_label,
-                        "Top Match": str(result_df[address_column].iloc[0]),
-                        "Top Score": best_score,
-                        "Scoring Time (sec)": elapsed,
-                        "Records Scored": scored_count,
-                    }
-                )
+                summary_rows.append({
+                    "Model": model_label,
+                    "Top Match": str(result_df[address_column].iloc[0]),
+                    "Top Score": best_score,
+                    "Scoring Time (sec)": elapsed,
+                    "Records Scored": scored_count,
+                })
 
             except Exception as exc:
                 st.error(f"{model_label} failed: {exc}")
@@ -547,19 +466,20 @@ if search_clicked:
         if summary_rows:
             st.divider()
             st.subheader("📊 Model comparison")
-            summary_df = pd.DataFrame(summary_rows)
-            st.dataframe(summary_df, use_container_width=True, hide_index=True)
-
+            st.dataframe(
+                pd.DataFrame(summary_rows),
+                use_container_width=True,
+                hide_index=True,
+            )
             if len(summary_rows) > 1:
                 st.info(
-                    "Compare the ranked addresses and verify the correct record manually. "
-                    "A higher score from one model cannot be compared directly with "
-                    "another model's score."
+                    "Compare rankings within each model. Scores from different "
+                    "models are not directly comparable."
                 )
 
 
 # ============================================================
-# EXPORT LAST SEARCH RESULTS
+# EXPORT RESULTS
 # ============================================================
 
 if st.session_state.last_results:
@@ -570,22 +490,27 @@ if st.session_state.last_results:
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         for model_label, result_df in st.session_state.last_results.items():
             safe_sheet_name = re.sub(r"[\[\]:*?/\\]", "_", model_label)[:31]
-            result_df.to_excel(
-                writer,
-                sheet_name=safe_sheet_name,
-                index=False,
-            )
+            result_df.to_excel(writer, sheet_name=safe_sheet_name, index=False)
 
-        # Include search context in a separate sheet.
-        context = pd.DataFrame(
-            [
-                {
-                    "Search Address": st.session_state.last_query,
-                    "Data Source": st.session_state.data_source_label,
-                    "Exported At": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
-                }
-            ]
-        )
+            # Apply red fill to the top three ranked rows in the exported workbook.
+            from openpyxl.styles import Font, PatternFill
+
+            ws = writer.sheets[safe_sheet_name]
+            red_fill = PatternFill(
+                fill_type="solid",
+                fgColor="C62828",
+            )
+            white_font = Font(color="FFFFFF", bold=True)
+            for row_num in range(2, min(4, ws.max_row) + 1):
+                for cell in ws[row_num]:
+                    cell.fill = red_fill
+                    cell.font = white_font
+
+        context = pd.DataFrame([{
+            "Search Address": st.session_state.last_query,
+            "Data Source": st.session_state.data_source_label,
+            "Exported At": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }])
         context.to_excel(writer, sheet_name="Search Info", index=False)
 
     st.download_button(
