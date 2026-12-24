@@ -1,7 +1,8 @@
 import io
 import re
 import time
-from typing import Dict, List, Tuple
+from difflib import SequenceMatcher
+from typing import List, Tuple
 
 import gspread
 import pandas as pd
@@ -9,77 +10,33 @@ import streamlit as st
 import torch
 from google.oauth2.service_account import Credentials
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
+from openpyxl.styles import Font, PatternFill
 
 
 # ============================================================
-# CONFIGURATION
+# APP CONFIG
 # ============================================================
 
-st.set_page_config(
-    page_title="AI Address Match Tester",
-    page_icon="📍",
-    layout="wide",
-)
-
+st.set_page_config(page_title="AI Address Match Tester", page_icon="📍", layout="wide")
 st.title("📍 AI Address Match Tester")
 st.caption(
-    "Automatically connects to Google Sheets, loads the selected worksheet, "
-    "and ranks address matches with TinyBERT by default."
+    "Hybrid address matching: house/plot number + sector + locality, "
+    "with optional TinyBERT reranking."
 )
 
 DEVICE = torch.device("cpu")
-CPU_THREADS = 4
-torch.set_num_threads(CPU_THREADS)
+torch.set_num_threads(4)
 
-# The exact worksheet/tab name inside the spreadsheet configured in Secrets.
 WORKSHEET_NAME = "Start From-67378- Offer No."
-
-MODELS = {
-    "TinyBERT - Fastest": "cross-encoder/ms-marco-TinyBERT-L2-v2",
-    "MiniLM - Balanced": "cross-encoder/ms-marco-MiniLM-L6-v2",
-    "BGE Reranker - Base": "BAAI/bge-reranker-base",
-    "BGE Reranker - Multilingual": "BAAI/bge-reranker-v2-m3",
-}
-
+MODEL_ID = "cross-encoder/ms-marco-TinyBERT-L2-v2"
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets.readonly",
     "https://www.googleapis.com/auth/drive.readonly",
 ]
 
-
-# ============================================================
-# SESSION STATE
-# ============================================================
-
-def init_state():
-    defaults = {
-        "dataframe": None,
-        "data_source_label": None,
-        "last_results": {},
-        "last_query": "",
-        "sheet_loaded": False,
-        "sheet_error": None,
-    }
-    for key, value in defaults.items():
-        if key not in st.session_state:
-            st.session_state[key] = value
-
-
-init_state()
-
-
-# ============================================================
-# MODEL LOADING
-# ============================================================
-
-@st.cache_resource(show_spinner=False)
-def load_model(model_id: str):
-    """Download once and cache the tokenizer/model for this app process."""
-    tokenizer = AutoTokenizer.from_pretrained(model_id)
-    model = AutoModelForSequenceClassification.from_pretrained(model_id)
-    model.to(DEVICE)
-    model.eval()
-    return tokenizer, model
+st.session_state.setdefault("dataframe", None)
+st.session_state.setdefault("last_results", None)
+st.session_state.setdefault("last_query", "")
 
 
 # ============================================================
@@ -89,440 +46,408 @@ def load_model(model_id: str):
 @st.cache_resource(show_spinner=False)
 def get_google_client():
     if "gcp_service_account" not in st.secrets:
-        raise RuntimeError(
-            "Missing [gcp_service_account] in Streamlit Secrets. "
-            "Add the service-account JSON fields before deploying."
-        )
-
+        raise RuntimeError("Add [gcp_service_account] credentials to Streamlit Secrets.")
     credentials = Credentials.from_service_account_info(
-        dict(st.secrets["gcp_service_account"]),
-        scopes=SCOPES,
+        dict(st.secrets["gcp_service_account"]), scopes=SCOPES
     )
     return gspread.authorize(credentials)
 
 
-def get_sheet_url() -> str:
+def fetch_sheet() -> pd.DataFrame:
     url = str(st.secrets.get("sheet_url", "")).strip()
     if not url:
-        raise RuntimeError(
-            'Missing "sheet_url" in Streamlit Secrets. Add the Google '
-            "Spreadsheet URL as sheet_url = \"https://docs.google.com/...\"."
-        )
-    return url
+        raise RuntimeError('Add sheet_url = "YOUR_GOOGLE_SHEET_URL" to Streamlit Secrets.')
 
+    spreadsheet = get_google_client().open_by_url(url)
+    try:
+        worksheet = spreadsheet.worksheet(WORKSHEET_NAME)
+    except gspread.WorksheetNotFound:
+        names = ", ".join(ws.title for ws in spreadsheet.worksheets())
+        raise RuntimeError(f'Worksheet "{WORKSHEET_NAME}" not found. Available tabs: {names}')
 
-def fetch_google_sheet() -> pd.DataFrame:
-    """Fetch the configured worksheet automatically; no manual tab selection."""
-    client = get_google_client()
-    spreadsheet = client.open_by_url(get_sheet_url())
-
-    available_tabs = [ws.title for ws in spreadsheet.worksheets()]
-    if WORKSHEET_NAME not in available_tabs:
-        raise RuntimeError(
-            f'Worksheet "{WORKSHEET_NAME}" was not found. '
-            f"Available worksheet tabs: {', '.join(available_tabs)}"
-        )
-
-    worksheet = spreadsheet.worksheet(WORKSHEET_NAME)
     values = worksheet.get_all_values()
-
     if not values:
-        raise ValueError("The selected worksheet is empty.")
+        raise ValueError("The worksheet is empty.")
 
-    headers = [str(value).strip() for value in values[0]]
-    if not any(headers):
-        raise ValueError("The first row must contain column headers.")
+    headers = [str(x).strip() or f"Unnamed_{i+1}" for i, x in enumerate(values[0])]
+    seen, unique_headers = {}, []
+    for header in headers:
+        count = seen.get(header, 0)
+        seen[header] = count + 1
+        unique_headers.append(f"{header}_{count+1}" if count else header)
 
-    # Make duplicate and blank headers safe for pandas.
-    safe_headers = []
-    seen = {}
-    for index, header in enumerate(headers):
-        name = header or f"Unnamed_{index + 1}"
-        count = seen.get(name, 0)
-        seen[name] = count + 1
-        if count:
-            name = f"{name}_{count + 1}"
-        safe_headers.append(name)
-
-    normalized_rows = []
+    rows = []
     for row in values[1:]:
-        row = list(row)
-        if len(row) < len(safe_headers):
-            row.extend([""] * (len(safe_headers) - len(row)))
-        normalized_rows.append(row[:len(safe_headers)])
+        row = list(row) + [""] * max(0, len(headers) - len(row))
+        rows.append(row[:len(headers)])
 
-    df = pd.DataFrame(normalized_rows, columns=safe_headers)
+    df = pd.DataFrame(rows, columns=unique_headers)
     df = df.replace(r"^\s*$", pd.NA, regex=True).dropna(how="all").fillna("")
-
     if df.empty:
         raise ValueError("The worksheet has headers but no data rows.")
-
     return df
 
 
-def auto_load_sheet():
-    """Load the worksheet on the first app run; cache data in session state."""
-    if st.session_state.dataframe is not None:
-        return
+@st.cache_resource(show_spinner=False)
+def load_tinybert():
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
+    model = AutoModelForSequenceClassification.from_pretrained(MODEL_ID)
+    model.to(DEVICE)
+    model.eval()
+    return tokenizer, model
 
-    with st.spinner(f'Connecting to Google Sheets and loading "{WORKSHEET_NAME}"...'):
-        fetched = fetch_google_sheet()
 
-    st.session_state.dataframe = fetched
-    st.session_state.data_source_label = f"Google Sheets · {WORKSHEET_NAME}"
-    st.session_state.sheet_loaded = True
-    st.session_state.sheet_error = None
+def load_data(force=False):
+    if force:
+        st.session_state.dataframe = None
+        st.session_state.last_results = None
+    if st.session_state.dataframe is None:
+        with st.spinner(f'Connecting to Google Sheets · {WORKSHEET_NAME}...'):
+            st.session_state.dataframe = fetch_sheet()
+    return st.session_state.dataframe
 
 
 # ============================================================
-# ADDRESS NORMALIZATION AND SCORING
+# ADDRESS PARSING / HYBRID MATCHING
 # ============================================================
 
-def clean_address(value) -> str:
-    if value is None or pd.isna(value):
-        return ""
-    text = str(value).lower().strip()
-    # Preserve house numbers, hyphens, sectors, and locality information.
-    return re.sub(r"\s+", " ", text)
+def norm(value) -> str:
+    value = "" if value is None else str(value)
+    value = value.lower().strip()
+    value = value.replace("&", " and ")
+    value = re.sub(r"[^a-z0-9]+", " ", value)
+    return re.sub(r"\s+", " ", value).strip()
 
 
-def calculate_scores(
-    query: str,
-    addresses: List[str],
-    tokenizer,
-    model,
-    batch_size: int = 16,
-    max_length: int = 256,
-) -> List[float]:
-    scores = []
-    total = len(addresses)
-    progress = st.progress(0.0, text="Scoring address candidates...")
+def compact(value) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(value).lower())
+
+
+def extract_sector(text: str):
+    match = re.search(r"\b(?:sector|sec)\s*[-:#]?\s*(\d+[a-z]?)\b", text, re.I)
+    return match.group(1).lower() if match else None
+
+
+def extract_house(text: str):
+    """Extract plot/house token before sector; A-254, A254 and 254 are supported."""
+    normalized = norm(text)
+    sector_match = re.search(r"\\b(?:sector|sec)\\s*[-:#]?\\s*\\d+[a-z]?\\b", normalized)
+    prefix = normalized[:sector_match.start()] if sector_match else normalized
+    prefix = re.sub(r"^(?:house\\s+no|h\\s+no|plot\\s+no|flat\\s+no|no)\\s+", "", prefix)
+    # "A-254" normalizes to "a 254"; join the prefix and number as A254.
+    match = re.match(r"^\\s*([a-z]{0,3})\\s*(\\d+[a-z]?)\\b", prefix)
+    if match:
+        return (match.group(1) + match.group(2)).lower()
+    tokens = re.findall(r"\\b[a-z]{0,3}\\d+[a-z]?\\b", prefix)
+    return tokens[0] if tokens else None
+
+
+def house_similarity(q_house, c_house) -> float:
+    if not q_house or not c_house:
+        return 0.0
+    q, c = compact(q_house), compact(c_house)
+    if q == c:
+        return 1.0
+    # A254 vs 254: strong but not full match because the letter prefix differs.
+    q_num = re.sub(r"\D", "", q)
+    c_num = re.sub(r"\D", "", c)
+    if q_num and q_num == c_num:
+        return 0.82
+    return SequenceMatcher(None, q, c).ratio()
+
+
+def component_score(query: str, candidate: str):
+    qn, cn = norm(query), norm(candidate)
+    q_house, c_house = extract_house(query), extract_house(candidate)
+    q_sector, c_sector = extract_sector(query), extract_sector(candidate)
+
+    # Address components are weighted deliberately: house number matters most.
+    house_sim = house_similarity(q_house, c_house)
+    sector_sim = 1.0 if q_sector and c_sector and q_sector == c_sector else 0.0
+
+    q_words = set(qn.split())
+    c_words = set(cn.split())
+    locality_words = {"noida", "gurgaon", "gurugram", "delhi", "greater", "mohali"}
+    q_locality = q_words & locality_words
+    locality_sim = 1.0 if q_locality and q_locality.issubset(c_words) else 0.0
+
+    # A conflicting sector should be penalized, not treated as a semantic near-match.
+    sector_conflict = bool(q_sector and c_sector and q_sector != c_sector)
+
+    score = 60.0 * house_sim + 30.0 * sector_sim + 10.0 * locality_sim
+    if sector_conflict:
+        score -= 25.0
+    if q_house and not c_house:
+        score -= 12.0
+
+    # Token overlap is only a small fallback where the query lacks parsed components.
+    if not q_house and not q_sector:
+        overlap = len(q_words & c_words) / max(1, len(q_words))
+        score = max(score, overlap * 65.0)
+
+    return max(0.0, min(100.0, score)), q_house, c_house, q_sector, c_sector
+
+
+def build_hybrid_candidates(df, address_column, query, batch_size=500):
+    """Score every row in chunks and continuously publish the current best result."""
+    progress = st.progress(0.0, text="Scanning address components...")
+    live = st.empty()
+    records = []
+    total = len(df)
 
     for start in range(0, total, batch_size):
-        batch = addresses[start:start + batch_size]
-        encoded = tokenizer(
-            [query] * len(batch),
-            batch,
-            padding=True,
-            truncation=True,
-            max_length=max_length,
-            return_tensors="pt",
-        )
-        encoded = {key: value.to(DEVICE) for key, value in encoded.items()}
-
-        with torch.inference_mode():
-            logits = model(**encoded).logits.reshape(-1)
-            scores.extend(float(score) for score in logits.detach().cpu().tolist())
+        batch = df.iloc[start:start + batch_size]
+        for offset, (_, row) in enumerate(batch.iterrows()):
+            address = str(row.get(address_column, ""))
+            score, qh, ch, qs, cs = component_score(query, address)
+            record = row.to_dict()
+            record.update({
+                "Source Row": start + offset + 2,
+                "Address Match Score": round(score, 2),
+                "House Match": "Exact" if qh and ch and compact(qh) == compact(ch)
+                               else ("Number similar" if qh and ch and re.sub(r"\D", "", compact(qh)) == re.sub(r"\D", "", compact(ch)) else "Partial/No match"),
+                "Query House": qh or "",
+                "Record House": ch or "",
+                "Query Sector": qs or "",
+                "Record Sector": cs or "",
+            })
+            records.append(record)
 
         done = min(start + len(batch), total)
-        progress.progress(done / total, text=f"Scoring addresses: {done:,}/{total:,}")
+        progress.progress(done / total, text=f"Checking address components: {done:,}/{total:,}")
+
+        # Show the live best row found so far while scanning.
+        current = pd.DataFrame(records).nlargest(1, "Address Match Score")
+        if not current.empty:
+            best = current.iloc[0]
+            live.markdown(
+                f"**LIVE BEST MATCH · {done:,}/{total:,} records checked**  \\n"
+                f"**{best[address_column]}**  \\n"
+                f"Address score: **{best['Address Match Score']:.1f}/100** · "
+                f"Source row: **{best['Source Row']}**"
+            )
 
     progress.empty()
-    return scores
-
-
-def run_model_search(
-    df: pd.DataFrame,
-    address_column: str,
-    query: str,
-    model_label: str,
-    top_k: int,
-    batch_size: int,
-) -> Tuple[pd.DataFrame, float, int]:
-    tokenizer, model = load_model(MODELS[model_label])
-
-    work = df.copy()
-    # Google Sheets row 1 contains headers, so first data row is row 2.
-    work.insert(0, "Source Row", range(2, len(work) + 2))
-    work["_normalized_address"] = work[address_column].apply(clean_address)
-
-    valid = work[work["_normalized_address"] != ""].copy()
-    if valid.empty:
-        raise ValueError("The selected address column has no non-empty addresses.")
-
-    started = time.perf_counter()
-    scores = calculate_scores(
-        query=clean_address(query),
-        addresses=valid["_normalized_address"].tolist(),
-        tokenizer=tokenizer,
-        model=model,
-        batch_size=batch_size,
+    live.empty()
+    result = pd.DataFrame(records).sort_values(
+        "Address Match Score", ascending=False, kind="stable"
     )
-    elapsed = time.perf_counter() - started
-
-    valid["Match Score"] = scores
-    valid["Model"] = model_label
-    valid = valid.sort_values(
-        by="Match Score",
-        ascending=False,
-        kind="stable",
-    ).head(top_k)
-
-    valid.insert(0, "Rank", range(1, len(valid) + 1))
-    valid = valid.drop(columns=["_normalized_address"], errors="ignore")
-    return valid, elapsed, len(scores)
+    return result
 
 
-def highlight_best_rows(result_df: pd.DataFrame):
-    """Highlight the three highest-ranked results in red."""
-    def row_style(row):
-        if int(row["Rank"]) <= min(3, len(result_df)):
-            return [
-                "background-color: #c62828; color: white; font-weight: 700;"
-            ] * len(row)
-        return [""] * len(row)
+def rerank_with_tinybert(candidates: pd.DataFrame, address_column: str, query: str,
+                          rerank_count: int, batch_size: int = 32):
+    """Use TinyBERT only on a small shortlist; structured address score remains dominant."""
+    tokenizer, model = load_tinybert()
+    work = candidates.head(rerank_count).copy()
+    texts = work[address_column].astype(str).tolist()
+    scores = []
+    progress = st.progress(0.0, text="TinyBERT reranking shortlist...")
 
-    return result_df.style.apply(row_style, axis=1).format(
-        {"Match Score": "{:.4f}"}
-    )
+    for start in range(0, len(texts), batch_size):
+        batch = texts[start:start + batch_size]
+        encoded = tokenizer(
+            [query] * len(batch), batch, padding=True, truncation=True,
+            max_length=128, return_tensors="pt"
+        )
+        with torch.inference_mode():
+            logits = model(**{k: v.to(DEVICE) for k, v in encoded.items()}).logits.reshape(-1)
+        scores.extend(logits.cpu().tolist())
+        progress.progress(min(start + len(batch), len(texts)) / max(1, len(texts)),
+                          text=f"TinyBERT reranking: {min(start+len(batch),len(texts)):,}/{len(texts):,}")
+
+    progress.empty()
+    work["TinyBERT Raw Score"] = scores
+
+    # Normalize only within this query's shortlist. Do not display as probability.
+    low, high = min(scores), max(scores)
+    if high > low:
+        work["TinyBERT Relative Score"] = [
+            (s - low) / (high - low) * 100.0 for s in scores
+        ]
+    else:
+        work["TinyBERT Relative Score"] = 50.0
+
+    # Address structure dominates; model is a modest tie-breaker.
+    work["Final Match Score"] = (
+        0.85 * work["Address Match Score"] +
+        0.15 * work["TinyBERT Relative Score"]
+    ).round(2)
+
+    return work.sort_values("Final Match Score", ascending=False, kind="stable")
+
+
+def style_results(df):
+    def styles(row):
+        rank = int(row["Rank"])
+        if rank == 1:
+            color = "background-color:#b71c1c;color:white;font-weight:700;"
+        elif rank <= 3:
+            color = "background-color:#ef9a9a;color:#300;font-weight:700;"
+        else:
+            color = ""
+        return [color] * len(row)
+    return df.style.apply(styles, axis=1)
 
 
 # ============================================================
-# SIDEBAR
+# SIDEBAR / STARTUP
 # ============================================================
 
 with st.sidebar:
     st.header("⚙️ App settings")
-    st.success("Data source: Google Sheets")
+    st.write("**Data source:** Google Sheets")
     st.write(f"**Worksheet:** {WORKSHEET_NAME}")
-    st.write("**Default model:** TinyBERT - Fastest")
-    st.caption(
-        "The app uses read-only Google Sheets access. "
-        "Model inference runs locally on the app server using CPU."
-    )
+    st.write("**Default model:** TinyBERT · shortlist reranking")
     if st.button("🔄 Refresh Google Sheet", use_container_width=True):
-        st.session_state.dataframe = None
-        st.session_state.data_source_label = None
-        st.session_state.last_results = {}
-        st.session_state.sheet_loaded = False
+        load_data(force=True)
         st.rerun()
-
-
-# ============================================================
-# AUTOMATIC STARTUP
-# ============================================================
+    st.caption("Read-only Google Sheets connection. Address matching runs locally on CPU.")
 
 try:
-    auto_load_sheet()
+    df = load_data()
 except Exception as exc:
-    st.session_state.sheet_error = str(exc)
-
-if st.session_state.sheet_error:
-    st.error("Could not automatically load the Google Sheet.")
-    st.code(st.session_state.sheet_error)
-    st.info(
-        "Check that Streamlit Secrets contains sheet_url and "
-        "[gcp_service_account], and that the service-account email has "
-        "Viewer access to the spreadsheet."
-    )
+    st.error(f"Google Sheets connection failed: {exc}")
+    st.info("Check sheet_url, service-account credentials, and spreadsheet sharing.")
     st.stop()
 
-df = st.session_state.dataframe
-if df is None or df.empty:
-    st.warning("The Google worksheet contains no records.")
+df.columns = [str(c).strip() for c in df.columns]
+st.success(f"Connected · Loaded **{len(df):,} records** from **{WORKSHEET_NAME}**.")
+
+address_cols = [c for c in df.columns if "address" in c.lower()]
+if not address_cols:
+    st.error("No column containing 'address' was found. Please check the worksheet headers.")
     st.stop()
 
-df = df.copy()
-df.columns = [str(column).strip() for column in df.columns]
+# Load TinyBERT during startup, but keep the app usable if the model download fails.
+try:
+    with st.spinner("Loading TinyBERT for optional shortlist reranking..."):
+        load_tinybert()
+    st.caption("TinyBERT loaded and ready.")
+except Exception as exc:
+    st.warning(f"TinyBERT unavailable; hybrid address matching will still work. Details: {exc}")
 
-st.success(
-    f'Connected · Loaded **{len(df):,} records** from '
-    f'**{WORKSHEET_NAME}**.'
-)
+m1, m2, m3 = st.columns(3)
+m1.metric("Total records", f"{len(df):,}")
+m2.metric("Total columns", f"{len(df.columns):,}")
+m3.metric("Address columns", len(address_cols))
 
-# Warm the default model on app startup so the first search is ready to run.
-with st.spinner("Preparing TinyBERT - Fastest (first startup downloads model weights)..."):
-    try:
-        load_model(MODELS["TinyBERT - Fastest"])
-        st.success("TinyBERT is loaded and ready.")
-    except Exception as exc:
-        st.error(f"TinyBERT could not be loaded: {exc}")
-        st.stop()
-
-
-# ============================================================
-# DATA OVERVIEW
-# ============================================================
-
-metric1, metric2, metric3 = st.columns(3)
-metric1.metric("Total records", f"{len(df):,}")
-metric2.metric("Total columns", f"{len(df.columns):,}")
-
-address_candidates = [
-    column for column in df.columns
-    if "address" in str(column).lower()
-]
-metric3.metric("Possible address columns", len(address_candidates))
-
-with st.expander("Preview loaded Google Sheet", expanded=False):
-    st.dataframe(df.head(15), use_container_width=True, hide_index=True)
+with st.expander("Preview Google Sheet", expanded=False):
+    st.dataframe(df.head(12), use_container_width=True, hide_index=True)
 
 
 # ============================================================
-# SEARCH WORKSPACE
+# SEARCH UI
 # ============================================================
 
 st.divider()
-st.header("🔎 Find matching addresses")
-
-if address_candidates:
-    default_address_index = 0
-    address_column_default = address_candidates[0]
-else:
-    address_column_default = df.columns[0]
-
+st.header("🔎 Address search")
 left, right = st.columns([2, 3])
-
 with left:
-    address_column = st.selectbox(
-        "Address column",
-        options=list(df.columns),
-        index=list(df.columns).index(address_column_default),
-    )
-
+    address_column = st.selectbox("Address column", address_cols)
 with right:
-    search_address = st.text_input(
-        "Enter address to search",
-        placeholder="Example: D-52, Prashant Vihar, New Delhi",
-    )
+    query = st.text_input("Enter address", placeholder="e.g. A254 Sector 43 Noida")
 
-model_col, top_col, batch_col = st.columns([2, 1, 1])
+c1, c2, c3 = st.columns([1, 1, 2])
+with c1:
+    top_k = st.selectbox("Results to display", [5, 10, 20, 50, 100], index=2)
+with c2:
+    rerank_count = st.selectbox("TinyBERT shortlist", [0, 25, 50, 100, 200], index=2)
+with c3:
+    st.caption("Set shortlist to 0 for fastest address-only matching. TinyBERT reranks only the strongest candidates.")
 
-with model_col:
-    selected_models = st.multiselect(
-        "Transformer models",
-        options=list(MODELS.keys()),
-        default=["TinyBERT - Fastest"],
-        help="TinyBERT is selected by default for fast CPU inference.",
-    )
-
-with top_col:
-    top_k = st.selectbox("Top matches", [5, 10, 20, 50, 100], index=1)
-
-with batch_col:
-    batch_size = st.selectbox("CPU batch size", [4, 8, 16, 32], index=2)
-
-search_clicked = st.button(
-    "🚀 Find matching addresses",
-    type="primary",
-    use_container_width=True,
-)
-
-if search_clicked:
-    if not search_address.strip():
-        st.warning("Enter an address before searching.")
-    elif not selected_models:
-        st.warning("Select at least one transformer model.")
+if st.button("🚀 Find best address match", type="primary", use_container_width=True):
+    if not query.strip():
+        st.warning("Enter an address to search.")
     else:
-        model_results: Dict[str, pd.DataFrame] = {}
-        summary_rows = []
-        st.session_state.last_query = search_address.strip()
+        started = time.perf_counter()
+        st.session_state.last_query = query.strip()
+        candidates = build_hybrid_candidates(df, address_column, query.strip())
 
-        for model_label in selected_models:
-            st.subheader(f"Results · {model_label}")
+        # Only send a shortlist to the cross-encoder. It must not override house/sector logic.
+        if rerank_count > 0:
             try:
-                with st.spinner(f"Running {model_label}..."):
-                    result_df, elapsed, scored_count = run_model_search(
-                        df=df,
-                        address_column=address_column,
-                        query=search_address,
-                        model_label=model_label,
-                        top_k=top_k,
-                        batch_size=batch_size,
+                with st.spinner("Refining the best candidates with TinyBERT..."):
+                    final = rerank_with_tinybert(
+                        candidates, address_column, query.strip(), rerank_count
                     )
-
-                model_results[model_label] = result_df
-
-                best_score = float(result_df["Match Score"].iloc[0])
-                a, b, c = st.columns(3)
-                a.metric("Best raw score", f"{best_score:.4f}")
-                b.metric("Addresses scored", f"{scored_count:,}")
-                c.metric("Scoring time", f"{elapsed:.2f} sec")
-
-                st.dataframe(
-                    highlight_best_rows(result_df),
-                    use_container_width=True,
-                    hide_index=True,
-                )
-                st.caption(
-                    "Red rows mark the three highest-ranked matches. "
-                    "Raw reranker scores are model-specific relevance scores, "
-                    "not calibrated probabilities or guaranteed correctness."
-                )
-
-                summary_rows.append({
-                    "Model": model_label,
-                    "Top Match": str(result_df[address_column].iloc[0]),
-                    "Top Score": best_score,
-                    "Scoring Time (sec)": elapsed,
-                    "Records Scored": scored_count,
-                })
-
             except Exception as exc:
-                st.error(f"{model_label} failed: {exc}")
+                st.warning(f"TinyBERT reranking skipped: {exc}")
+                final = candidates.head(max(top_k, 200)).copy()
+                final["Final Match Score"] = final["Address Match Score"]
+                final["TinyBERT Raw Score"] = None
+        else:
+            final = candidates.head(max(top_k, 200)).copy()
+            final["Final Match Score"] = final["Address Match Score"]
+            final["TinyBERT Raw Score"] = None
 
-        st.session_state.last_results = model_results
+        final = final.head(top_k).copy()
+        final.insert(0, "Rank", range(1, len(final) + 1))
+        final["Final Match Score"] = final["Final Match Score"].round(2)
 
-        if summary_rows:
-            st.divider()
-            st.subheader("📊 Model comparison")
+        st.session_state.last_results = final
+        elapsed = time.perf_counter() - started
+
+        if not final.empty:
+            best = final.iloc[0]
+            st.success(f"🏆 BEST MATCH: {best[address_column]}")
+            st.caption(
+                f"Final score: {best['Final Match Score']:.2f}/100 · "
+                f"Source row: {best['Source Row']}"
+            )
+            x, y, z = st.columns(3)
+            x.metric("Best match score", f"{best['Final Match Score']:.2f}/100")
+            y.metric("Records checked", f"{len(df):,}")
+            z.metric("Total search time", f"{elapsed:.2f} sec")
+
+            display_cols = [
+                "Rank", "Source Row", address_column, "Address Match Score",
+                "House Match", "Query House", "Record House",
+                "Query Sector", "Record Sector", "Final Match Score",
+                "TinyBERT Raw Score",
+            ]
+            display_cols = [c for c in display_cols if c in final.columns]
+            st.subheader("Ranked matches")
             st.dataframe(
-                pd.DataFrame(summary_rows),
+                style_results(final[display_cols]),
                 use_container_width=True,
                 hide_index=True,
             )
-            if len(summary_rows) > 1:
-                st.info(
-                    "Compare rankings within each model. Scores from different "
-                    "models are not directly comparable."
-                )
+            st.caption(
+                "The address score prioritizes house/plot number, then sector, then locality. "
+                "TinyBERT is a secondary reranker, not the source of truth. "
+                "Scores are ranking aids, not probabilities."
+            )
 
 
 # ============================================================
-# EXPORT RESULTS
+# EXPORT
 # ============================================================
 
-if st.session_state.last_results:
+if st.session_state.last_results is not None:
     st.divider()
-    st.subheader("⬇️ Export matching results")
-
+    st.subheader("⬇️ Export results")
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        for model_label, result_df in st.session_state.last_results.items():
-            safe_sheet_name = re.sub(r"[\[\]:*?/\\]", "_", model_label)[:31]
-            result_df.to_excel(writer, sheet_name=safe_sheet_name, index=False)
-
-            # Apply red fill to the top three ranked rows in the exported workbook.
-            from openpyxl.styles import Font, PatternFill
-
-            ws = writer.sheets[safe_sheet_name]
-            red_fill = PatternFill(
-                fill_type="solid",
-                fgColor="C62828",
-            )
-            white_font = Font(color="FFFFFF", bold=True)
-            for row_num in range(2, min(4, ws.max_row) + 1):
-                for cell in ws[row_num]:
-                    cell.fill = red_fill
-                    cell.font = white_font
-
-        context = pd.DataFrame([{
-            "Search Address": st.session_state.last_query,
-            "Data Source": st.session_state.data_source_label,
-            "Exported At": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
-        }])
-        context.to_excel(writer, sheet_name="Search Info", index=False)
+        st.session_state.last_results.to_excel(writer, index=False, sheet_name="Matches")
+        ws = writer.sheets["Matches"]
+        red = PatternFill(fill_type="solid", fgColor="B71C1C")
+        pale = PatternFill(fill_type="solid", fgColor="EF9A9A")
+        white = Font(color="FFFFFF", bold=True)
+        dark = Font(color="300000", bold=True)
+        for row_num in range(2, min(4, ws.max_row) + 1):
+            fill, font = (red, white) if row_num == 2 else (pale, dark)
+            for cell in ws[row_num]:
+                cell.fill = fill
+                cell.font = font
 
     st.download_button(
-        "Download ranked matches (.xlsx)",
+        "Download matches (.xlsx)",
         data=output.getvalue(),
-        file_name="address_matching_results.xlsx",
+        file_name="address_match_results.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         use_container_width=True,
     )
 
 st.divider()
-st.caption(
-    "Address Match Tester · Google Sheets access is read-only. "
-    "Original source columns are retained in the ranked results."
-)
+st.caption("AI Address Match Tester · Google Sheets access is read-only.")
