@@ -320,11 +320,11 @@ else:
         "in Streamlit Secrets will access it in read-only mode."
     )
 
-    sheet_url = st.text_input(
-        "Google Spreadsheet URL",
-        value=st.session_state.google_sheet_url,
-        placeholder="https://docs.google.com/spreadsheets/d/...",
-    )
+    sheet_url = st.secret.get("sheet_url", "").strip()
+    if not sheet_url:
+        st.error("Google sheet URL is missing from streamlit secrets.")
+        st.stop()
+    st.success("Google Sheets URL loaded from streamlit Secrets.")
 
     if sheet_url != st.session_state.google_sheet_url:
         st.session_state.google_sheet_url = sheet_url
